@@ -24,7 +24,13 @@ STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/hermes-attention"
 STATE="$STATE_DIR/state.json"
 mkdir -p -m 700 "$STATE_DIR"
 chmod 700 "$STATE_DIR" 2>/dev/null || true
-[ -f "$STATE" ] && chmod 600 "$STATE"
+# Use a separate inode so the widget can keep watching the state file.
+# Hold the lock through notification replacement and the final state write.
+lock_state() {
+  exec 9>"$STATE_DIR/hook.lock"
+  flock --exclusive 9
+  [ ! -f "$STATE" ] || chmod 600 "$STATE"
+}
 
 clip() { local s=$1 n=$2; [ ${#s} -gt "$n" ] && printf '%s...' "${s:0:$n}" || printf '%s' "$s"; }
 
@@ -46,7 +52,7 @@ clear_state() {
   printf '{"pending":false}' > "$STATE"
 }
 
-if [ "${1:-}" = "--clear" ]; then clear_state; exit 0; fi
+if [ "${1:-}" = "--clear" ]; then lock_state; clear_state; exit 0; fi
 
 payload=$(cat) || exit 0
 event=$(jq -r '.hook_event_name // empty' <<<"$payload" 2>/dev/null || true)
@@ -67,6 +73,7 @@ case "$event" in
     pattern_keys=$(field pattern_keys)
     session_key=$(field session_key)
 
+    lock_state
     prev_pending=false; prev_count=0; since=$(date +%s)
     if [ -f "$STATE" ]; then
       prev_pending=$(jq -r '.pending // false' "$STATE" 2>/dev/null || echo false)
@@ -93,7 +100,7 @@ case "$event" in
     # land in the notification daemon's history. The full text lives only
     # in the 0600 state file, shown on click by the bar widget's panel.
     id=$(notify-send -u critical -i dialog-warning "${replace[@]}" -p -- \
-      "Canari needs your approval" \
+      "Hermes needs your approval" \
       "An agent is waiting - open the attention panel for the command" \
       2>/dev/null || echo 0)
 
@@ -117,6 +124,7 @@ case "$event" in
 
   post_approval_response)
     [ "$surface" = "smart" ] && exit 0
+    lock_state
     [ -f "$STATE" ] || exit 0
     pending=$(jq -r '.pending // false' "$STATE" 2>/dev/null || echo false)
     [ "$pending" = "true" ] || exit 0

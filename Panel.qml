@@ -3,9 +3,10 @@ import QtQuick.Controls
 import Quickshell
 import Quickshell.Io
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 
-// Canari's beacon: pulses red while a Hermes agent is waiting for an
+// Hermes approval beacon: pulses red while a Hermes agent is waiting for an
 // approval decision. The hook script (~/.hermes/agent-hooks/attention.sh)
 // owns the state file and is its only writer; this widget only reads.
 // Left-click: panel with the flagged command. Right-click: silence.
@@ -15,8 +16,8 @@ Panel {
   ipcTarget: "bakugo.hermes-attention"
   manageIpc: false
 
-  readonly property color foreground: bar ? bar.foreground : Color.foreground
-  readonly property color urgent: bar ? bar.urgent : Color.urgent
+  readonly property color foreground: bar ? bar.foreground : Commons.Color.foreground
+  readonly property color urgent: bar ? bar.urgent : Commons.Color.urgent
   readonly property color dim: Qt.darker(foreground, 1.55)
   readonly property string fontFamily: bar ? bar.fontFamily : Style.font.family
 
@@ -133,7 +134,7 @@ Panel {
     }
 
     tooltipText: root.pending
-      ? "Canari needs your approval" + (root.count > 1 ? " (" + root.count + " waiting)" : "")
+      ? "Hermes needs your approval" + (root.count > 1 ? " (" + root.count + " waiting)" : "")
         + (root.waitingFor !== "" ? "\n" + root.waitingFor : "")
       : "Hermes approvals: all clear"
     onPressed: function(buttonCode) {
@@ -229,12 +230,13 @@ Panel {
           BorderSurface {
             visible: root.pending
             width: parent.width
-            implicitHeight: cmdText.implicitHeight + Style.spacing.xl * 2
+            implicitHeight: commandColumn.implicitHeight + Style.space(12) * 2
             color: root.alpha(root.urgent, 0.10)
             borderSpec: Border.flat(root.alpha(root.urgent, 0.45), 1)
             radius: Style.cornerRadius
 
             Column {
+              id: commandColumn
               anchors.left: parent.left
               anchors.right: parent.right
               anchors.verticalCenter: parent.verticalCenter
@@ -295,7 +297,7 @@ Panel {
               anchors.verticalCenter: parent.verticalCenter
               anchors.leftMargin: Style.space(12)
               anchors.rightMargin: Style.space(12)
-              text: "No approval prompts pending.\nWhen Canari needs permission, the bar chip pulses red and a critical toast pops on screen."
+              text: "No approval prompts pending.\nWhen Hermes needs permission, the bar chip pulses red and a critical toast pops on screen."
               color: root.dim
               font.family: root.fontFamily
               font.pixelSize: Style.font.caption

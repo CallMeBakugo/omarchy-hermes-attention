@@ -2,11 +2,11 @@
 
 See when Hermes Agent needs you to approve a command, even from another workspace. A pulsing Omarchy badge and a persistent desktop notification draw your attention to the pending request. Click the badge to read the command, the reason it was flagged, and when the request arrived.
 
-![Hermes Attention showing clear and pending states](preview.png)
+[![Hermes Attention showing a pending approval](preview.png)](docs/panel.png)
 
 ## Install
 
-Requires Omarchy 4.x, [Hermes Agent](https://github.com/NousResearch/hermes-agent) with shell hooks, and Git for hook setup, and the `jq`, `notify-send`, and `busctl` commands.
+Requires Omarchy 4.x, [Hermes Agent](https://github.com/NousResearch/hermes-agent) with shell hooks, Git for hook setup, and the `jq`, `flock` (util-linux), `notify-send`, and `busctl` commands.
 
 ```sh
 omarchy plugin add https://github.com/CallMeBakugo/omarchy-hermes-attention.git
