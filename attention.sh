@@ -1,141 +1,261 @@
 #!/usr/bin/env bash
-# Canari's attention beacon - bridges Hermes approval prompts to the
-# desktop. Registered in ~/.hermes/config.yaml under hooks: for
-# pre_approval_request and post_approval_response.
-#
-#   pre  (surface != smart): write a pending state file and pop a critical
-#         notification (stays until answered; bypasses Omarchy DND because
-#         it is urgency=critical sent from app_name notify-send - do NOT
-#         add a -a flag, that would break the DND bypass).
-#   post (surface != smart): decrement/clear the state and close the toast.
-#   --clear                 : force-clear (bar widget right-click / stale).
-#
-# The state file is the single source of truth for the
-# bakugo.hermes-attention bar widget; only this script writes it.
-# In-place writes (>) keep the inode stable so FileView watchers survive.
+# Install a single, commit-pinned hook and keep stdin available for Hermes.
+exec /usr/bin/python3 -I /dev/fd/3 "$@" 3<<'HERMES_HOOK'
+"""Read and update the local Hermes approval state."""
+import fcntl
+import hashlib
+import json
+import os
+import re
+import secrets
+import stat
+import subprocess
+import sys
+import time
+from contextlib import contextmanager
 
-set -euo pipefail
+INPUT_LIMIT = 64 * 1024
+STATE_LIMIT = 16 * 1024
+FIELD_LIMITS = {"command": 500, "description": 240, "patternKeys": 256,
+                "sessionKey": 128, "surface": 64}
+DIRECTORY = os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW
+SAFE_FILE = os.O_NOFOLLOW | os.O_NONBLOCK
+STATE_NAME = "state.json"
 
-# Everything this script creates (state file, temp files) holds approval
-# commands and session identifiers: keep it owner-only.
-umask 077
 
-STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/hermes-attention"
-STATE="$STATE_DIR/state.json"
-mkdir -p -m 700 "$STATE_DIR"
-chmod 700 "$STATE_DIR" 2>/dev/null || true
-# Use a separate inode so the widget can keep watching the state file.
-# Hold the lock through notification replacement and the final state write.
-lock_state() {
-  exec 9>"$STATE_DIR/hook.lock"
-  flock --exclusive 9
-  [ ! -f "$STATE" ] || chmod 600 "$STATE"
-}
+@contextmanager
+def state_directory(create):
+    base = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
+    if not os.path.isabs(base):
+        raise ValueError("State directory must be absolute")
+    parts = os.path.normpath(os.path.join(base, "hermes-attention")).split("/")
+    fd = os.open("/", DIRECTORY)
+    try:
+        for part in filter(None, parts):
+            try:
+                child = os.open(part, DIRECTORY, dir_fd=fd)
+            except FileNotFoundError:
+                if not create:
+                    raise
+                try:
+                    os.mkdir(part, 0o700, dir_fd=fd)
+                except FileExistsError:
+                    pass
+                child = os.open(part, DIRECTORY, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        info = os.fstat(fd)
+        if info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise PermissionError("Private state directory required")
+        yield fd
+    finally:
+        os.close(fd)
 
-clip() { local s=$1 n=$2; [ ${#s} -gt "$n" ] && printf '%s...' "${s:0:$n}" || printf '%s' "$s"; }
 
-read_state_field() { # $1 = jq path
-  if [ -f "$STATE" ]; then jq -r "$1 // 0" "$STATE" 2>/dev/null || printf 0; else printf 0; fi
-}
+def private_file(fd):
+    info = os.fstat(fd)
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+            or info.st_nlink != 1 or info.st_mode & 0o077):
+        raise PermissionError("Private regular file required")
+    return info
 
-close_notification() {
-  local id
-  id=$(read_state_field '.notifId')
-  if [ "$id" -gt 0 ] 2>/dev/null; then
-    busctl --user call org.freedesktop.Notifications /org/freedesktop/Notifications \
-      org.freedesktop.Notifications CloseNotification u "$id" >/dev/null 2>&1 || true
-  fi
-}
 
-clear_state() {
-  close_notification
-  printf '{"pending":false}' > "$STATE"
-}
+def clipped(value, limit):
+    if isinstance(value, list):
+        value = ",".join(item for item in value if isinstance(item, str))
+    if not isinstance(value, str):
+        return ""
+    return value if len(value) <= limit else value[:limit - 1] + "…"
 
-if [ "${1:-}" = "--clear" ]; then lock_state; clear_state; exit 0; fi
 
-payload=$(cat) || exit 0
-event=$(jq -r '.hook_event_name // empty' <<<"$payload" 2>/dev/null || true)
+def number(value):
+    return value if type(value) is int and 0 <= value <= 0xffffffff else 0
 
-field() { # $1 = key; event kwargs live in .extra, fall back to top level
-  jq -r --arg k "$1" \
-    'try ((.extra[$k] // .[$k] // "")) catch "" | if type=="array" then join(",") else tostring end' \
-    <<<"$payload" 2>/dev/null || printf ''
-}
 
-surface=$(field surface)
+def read_state(directory):
+    try:
+        fd = os.open(STATE_NAME, os.O_RDONLY | SAFE_FILE, dir_fd=directory)
+    except FileNotFoundError:
+        return None
+    with os.fdopen(fd, "rb") as source:
+        info = private_file(source.fileno())
+        if info.st_size > STATE_LIMIT:
+            raise ValueError("State too large")
+        raw = source.read(STATE_LIMIT + 1)
+        if len(raw) > STATE_LIMIT:
+            raise ValueError("State too large")
+    state = json.loads(raw)
+    if not isinstance(state, dict):
+        raise ValueError("Invalid state")
+    if state.get("pending") is not True:
+        return {"pending": False}
+    result = {key: clipped(state.get(key), limit) for key, limit in FIELD_LIMITS.items()}
+    # Older hooks did not assign generations. Include file identity and mtime
+    # so their same-second requests can also expire conditionally.
+    generation = state.get("generation")
+    if not isinstance(generation, str) or not re.fullmatch("[0-9a-f]{32}", generation):
+        generation = hashlib.blake2s(raw + str((info.st_ino, info.st_mtime_ns)).encode(),
+                                     digest_size=16).hexdigest()
+    return dict(result, pending=True, count=max(1, number(state.get("count"))),
+                since=number(state.get("since")), notifId=number(state.get("notifId")),
+                generation=generation)
 
-case "$event" in
-  pre_approval_request)
-    [ "$surface" = "smart" ] && exit 0   # auxiliary-LLM auto-decision: no human is waiting
-    command_txt=$(clip "$(field command)" 500)
-    description=$(clip "$(field description)" 240)
-    pattern_keys=$(field pattern_keys)
-    session_key=$(field session_key)
 
-    lock_state
-    prev_pending=false; prev_count=0; since=$(date +%s)
-    if [ -f "$STATE" ]; then
-      prev_pending=$(jq -r '.pending // false' "$STATE" 2>/dev/null || echo false)
-      prev_count=$(jq -r '.count // 0' "$STATE" 2>/dev/null || echo 0)
-    fi
-    if [ "$prev_pending" = "true" ]; then
-      count=$((prev_count + 1))
-    else
-      count=1
-    fi
-    # `since` resets on every prompt: fresh activity means the session is
-    # alive, so the widget's stale timer must restart with it.
+def write_state(directory, state):
+    tmp = ".pending-" + secrets.token_hex(12)
+    fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY | SAFE_FILE, 0o600, dir_fd=directory)
+    try:
+        with os.fdopen(fd, "wb") as out:
+            data = json.dumps(state, ensure_ascii=True, separators=(",", ":")).encode()
+            if len(data) > STATE_LIMIT:
+                raise ValueError("State too large")
+            out.write(data)
+        os.replace(tmp, STATE_NAME, src_dir_fd=directory, dst_dir_fd=directory)
+    finally:
+        try:
+            os.unlink(tmp, dir_fd=directory)
+        except FileNotFoundError:
+            pass
 
-    prev_id=$(read_state_field '.notifId')
-    replace=()
-    if [ "$prev_pending" = "true" ] && [ "$prev_id" -gt 0 ] 2>/dev/null; then
-      replace=(-r "$prev_id")
-    fi
 
-    # No -a flag on purpose: app_name must stay "notify-send" for the
-    # Omarchy notifications service to let critical alerts through DND.
-    # The toast body is STATIC on purpose: command and description text
-    # never travel through any process's argv (visible via ps) and never
-    # land in the notification daemon's history. The full text lives only
-    # in the 0600 state file, shown on click by the bar widget's panel.
-    id=$(notify-send -u critical -i dialog-warning "${replace[@]}" -p -- \
-      "Hermes needs your approval" \
-      "An agent is waiting - open the attention panel for the command" \
-      2>/dev/null || echo 0)
+def notify(previous_id):
+    replace = ["-r", str(previous_id)] if previous_id else []
+    try:
+        reply = subprocess.run(["notify-send", "-u", "critical", "-i", "dialog-warning",
+                                *replace, "-p", "--", "Hermes needs your approval",
+                                "An agent is waiting - open the attention panel for the command"],
+                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=5)
+        return number(int(reply.stdout)) if reply.returncode == 0 else 0
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return 0
 
-    # Sensitive strings (command, description, pattern/session keys) are
-    # written to 0600 temp files and bound with --rawfile, so they appear
-    # in no process arguments; only filename placeholders do.
-    tf() { local t; t=$(mktemp "$STATE_DIR/.XXXXXX"); printf '%s' "$1" > "$t"; printf '%s' "$t"; }
-    cmdf=$(tf "$command_txt")  descf=$(tf "$description")
-    pkf=$(tf "$pattern_keys")  skf=$(tf "$session_key")  sff=$(tf "$surface")
 
-    jq -n --argjson count "$count" \
-      --argjson since "$since" --argjson notifId "${id:-0}" \
-      --rawfile command "$cmdf" --rawfile description "$descf" \
-      --rawfile patternKeys "$pkf" --rawfile sessionKey "$skf" \
-      --rawfile surface "$sff" \
-      '{pending:true,count:$count,command:$command,description:$description,
-        patternKeys:$patternKeys,sessionKey:$sessionKey,surface:$surface,
-        since:$since,notifId:$notifId}' > "$STATE"
-    rm -f "$cmdf" "$descf" "$pkf" "$skf" "$sff"
-    ;;
+def clear(directory, previous):
+    if previous.get("notifId"):
+        try:
+            subprocess.run(["busctl", "--user", "call", "org.freedesktop.Notifications",
+                            "/org/freedesktop/Notifications", "org.freedesktop.Notifications",
+                            "CloseNotification", "u", str(previous["notifId"])],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    write_state(directory, {"pending": False})
 
-  post_approval_response)
-    [ "$surface" = "smart" ] && exit 0
-    lock_state
-    [ -f "$STATE" ] || exit 0
-    pending=$(jq -r '.pending // false' "$STATE" 2>/dev/null || echo false)
-    [ "$pending" = "true" ] || exit 0
-    count=$(jq -r '.count // 1' "$STATE" 2>/dev/null || echo 1)
-    if [ "$count" -gt 1 ]; then
-      jq --argjson c "$((count - 1))" '.count=$c' "$STATE" > "$STATE.tmp" \
-        && cat "$STATE.tmp" > "$STATE" && rm -f "$STATE.tmp"
-    else
-      clear_state
-    fi
-    ;;
 
-  *) exit 0 ;;
-esac
+def publish(directory):
+    try:
+        state = read_state(directory)
+    except (OSError, ValueError, RecursionError):
+        state = None
+    print(json.dumps(state, separators=(",", ":")), flush=True)
+
+
+def watch_state():
+    from gi.repository import Gio, GLib
+
+    with state_directory(True) as directory:
+        # Watch the directory inode. Atomic replacements keep this watch alive
+        # and no unvalidated file content crosses into the desktop shell.
+        folder = Gio.File.new_for_path(f"/proc/self/fd/{directory}")
+        monitor = folder.monitor_directory(Gio.FileMonitorFlags.WATCH_MOVES, None)
+        loop = GLib.MainLoop()
+        pending = 0
+
+        def emit():
+            nonlocal pending
+            pending = 0
+            publish(directory)
+            return False
+
+        def changed(_, file, other, event):
+            nonlocal pending
+            if file.equal(folder) and event in (Gio.FileMonitorEvent.DELETED, Gio.FileMonitorEvent.MOVED_OUT):
+                loop.quit()
+            elif not pending and any(item and item.get_basename() == STATE_NAME for item in (file, other)):
+                pending = GLib.timeout_add(40, emit)
+
+        def refresh(fd, condition):
+            if condition & (GLib.IO_HUP | GLib.IO_ERR) or not os.read(fd, 1024):
+                loop.quit()
+                return False
+            publish(directory)
+            return True
+
+        monitor.connect("changed", changed)
+        GLib.io_add_watch(sys.stdin.fileno(), GLib.PRIORITY_DEFAULT,
+                          GLib.IO_IN | GLib.IO_HUP | GLib.IO_ERR, refresh)
+        publish(directory)
+        try:
+            loop.run()
+        finally:
+            monitor.cancel()
+
+
+def main(args):
+    if args == ["--watch"]:
+        watch_state()
+        return
+    if args == ["--read"]:
+        try:
+            with state_directory(False) as directory:
+                publish(directory)
+        except OSError:
+            print("null")
+        return
+
+    if not args:
+        raw = sys.stdin.buffer.read(INPUT_LIMIT + 1)
+        if not raw or len(raw) > INPUT_LIMIT:
+            return
+        payload = json.loads(raw)
+        if not isinstance(payload, dict):
+            return
+        event = payload.get("hook_event_name")
+        if event not in ("pre_approval_request", "post_approval_response"):
+            return
+        extra = payload.get("extra")
+        fields = payload | extra if isinstance(extra, dict) else payload
+        if fields.get("surface") == "smart":
+            return
+    elif args == ["--clear"] or (len(args) == 2 and args[0] == "--clear-if"):
+        event = "clear"
+    else:
+        raise ValueError("Unknown command")
+
+    with state_directory(True) as directory:
+        lock = os.open("hook.lock", os.O_CREAT | os.O_RDWR | SAFE_FILE, 0o600, dir_fd=directory)
+        try:
+            private_file(lock)
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            try:
+                previous = read_state(directory) or {}
+            except (ValueError, RecursionError):
+                # A new prompt can replace an oversized or malformed legacy
+                # record after the file has passed the ownership/type checks.
+                if event != "pre_approval_request" and args != ["--clear"]:
+                    return
+                previous = {}
+            if event == "pre_approval_request":
+                keys = {"patternKeys": "pattern_keys", "sessionKey": "session_key"}
+                state = {k: clipped(fields.get(keys.get(k, k)), n) for k, n in FIELD_LIMITS.items()}
+                state.update(pending=True, count=min(0xffffffff, previous.get("count", 0) + 1),
+                             since=int(time.time()), generation=secrets.token_hex(16),
+                             notifId=notify(previous.get("notifId", 0)))
+                write_state(directory, state)
+            elif previous.get("pending"):
+                if event == "post_approval_response" and previous["count"] > 1:
+                    previous["count"] -= 1
+                    write_state(directory, previous)
+                elif args[:1] != ["--clear-if"] or args[1] == previous["generation"]:
+                    clear(directory, previous)
+        finally:
+            os.close(lock)
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    try:
+        main(sys.argv[1:])
+    except (OSError, ValueError, RecursionError) as error:
+        sys.exit("Hermes attention: " + type(error).__name__)
+HERMES_HOOK

@@ -6,7 +6,7 @@ See when Hermes Agent needs you to approve a command, even from another workspac
 
 ## Install
 
-Requires Omarchy 4.x, [Hermes Agent](https://github.com/NousResearch/hermes-agent) with shell hooks, Git for hook setup, and the `jq`, `flock` (util-linux), `notify-send`, and `busctl` commands.
+Requires Omarchy 4.x, [Hermes Agent](https://github.com/NousResearch/hermes-agent) with shell hooks, Git for hook setup, and Python 3.9 or newer with PyGObject (`python-gobject` on Arch), and the `notify-send` and `busctl` commands.
 
 ```sh
 omarchy plugin add https://github.com/CallMeBakugo/omarchy-hermes-attention.git

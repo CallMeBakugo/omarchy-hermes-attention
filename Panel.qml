@@ -21,9 +21,6 @@ Panel {
   readonly property color dim: Qt.darker(foreground, 1.55)
   readonly property string fontFamily: bar ? bar.fontFamily : Style.font.family
 
-  readonly property string stateDir: Quickshell.env("XDG_STATE_HOME")
-    || (Quickshell.env("HOME") + "/.local/state")
-
   property var state: null
   readonly property bool pending: !!state && state.pending === true
   readonly property int count: state && state.count > 0 ? state.count : 0
@@ -43,41 +40,59 @@ Panel {
 
   function alpha(c, a) { return Qt.rgba(c.r, c.g, c.b, a) }
 
+  readonly property string helper: decodeURIComponent(Qt.resolvedUrl("attention.sh").toString().slice(7))
+
   function silence() {
-    const hermesHome = Quickshell.env("HERMES_HOME") || (Quickshell.env("HOME") + "/.hermes")
-    Quickshell.execDetached([hermesHome + "/agent-hooks/attention.sh", "--clear"])
+    Quickshell.execDetached([helper, "--clear"])
   }
 
   onOpenedChanged: if (opened) {
-    stateFile.reload()
+    root.refreshState()
     Qt.callLater(function() { keyCatcher.forceActiveFocus() })
   }
 
-  // Fresh prompt = still alive: every new `since` restarts the stale timer.
-  onSinceEpochChanged: if (pending) staleTimer.restart()
+  // Multiple prompts may arrive in the same second. Each has its own generation.
+  readonly property string generation: state && state.generation || ""
+  readonly property int staleMs: Math.max(1, Number(root.setting("staleMin", 30))) * 60000
+  function armStaleTimer() {
+    staleTimer.stop()
+    if (generation) {
+      const age = sinceEpoch ? Math.max(0, Date.now() - sinceEpoch * 1000) : 0
+      staleTimer.interval = Math.max(1, staleMs - age)
+      staleTimer.observed = generation
+      staleTimer.restart()
+    }
+  }
+
+  onGenerationChanged: Qt.callLater(armStaleTimer)
+  onStaleMsChanged: Qt.callLater(armStaleTimer)
 
   // Self-hiding like the stock agents widget: no state file ever read
   // means nothing has needed attention yet - collapse the slot entirely.
-  visible: stateFile.loaded
+  visible: root.state !== null
   implicitWidth: button.implicitWidth
   implicitHeight: button.implicitHeight
 
-  FileView {
-    id: stateFile
-    path: root.stateDir + "/hermes-attention/state.json"
-    watchChanges: true
-    printErrors: false
-    onFileChanged: reload()
-    onLoaded: root.parseState(text())
-    onLoadFailed: root.state = null
+  function refreshState() {
+    if (reader.running) reader.write("refresh\n")
+    else reader.running = true
   }
 
-  function parseState(content) {
-    try {
-      var parsed = JSON.parse(String(content || ""))
-      root.state = parsed && typeof parsed === "object" ? parsed : null
-    } catch (e) {
+  Timer { id: retry; interval: 30000; onTriggered: root.refreshState() }
+  Process {
+    id: reader
+    command: [root.helper, "--watch"]
+    stdinEnabled: true
+    running: true
+    stdout: SplitParser {
+      onRead: function(line) {
+        try { root.state = line.length <= 16384 ? JSON.parse(line) : null }
+        catch (e) { root.state = null }
+      }
+    }
+    onExited: {
       root.state = null
+      retry.restart()
     }
   }
 
@@ -87,7 +102,7 @@ Panel {
     function close(): void { root.close() }
     function toggle(): void { root.toggle() }
     function silence(): void { root.silence() }
-    function refresh(): string { stateFile.reload(); return "ok" }
+    function refresh(): string { root.refreshState(); return "ok" }
   }
 
   // ---- bar chip -----------------------------------------------------------
@@ -135,7 +150,7 @@ Panel {
 
     tooltipText: root.pending
       ? "Hermes needs your approval" + (root.count > 1 ? " (" + root.count + " waiting)" : "")
-        + (root.waitingFor !== "" ? "\n" + root.waitingFor : "")
+        + (root.waitingFor !== "" ? "\n" + root.waitingFor.replace(/</g, "‹").replace(/>/g, "›") : "")
       : "Hermes approvals: all clear"
     onPressed: function(buttonCode) {
       if (buttonCode === Qt.RightButton) root.silence()
@@ -149,10 +164,9 @@ Panel {
   // the next prompt re-arms everything.
   Timer {
     id: staleTimer
-    interval: Math.max(1, Number(root.setting("staleMin", 30))) * 60000
-    running: root.pending
+    property string observed: ""
     repeat: false
-    onTriggered: root.silence()
+    onTriggered: if (observed) Quickshell.execDetached([root.helper, "--clear-if", observed])
   }
 
   // ---- click panel ---------------------------------------------------------
@@ -174,7 +188,7 @@ Panel {
       onCloseRequested: root.close()
       onTextKey: function(t) {
         if (t === "s" || t === "S") root.silence()
-        if (t === "r" || t === "R") stateFile.reload()
+        if (t === "r" || t === "R") root.refreshState()
       }
 
       Flickable {
