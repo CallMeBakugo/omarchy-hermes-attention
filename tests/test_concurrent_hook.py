@@ -16,7 +16,7 @@ class ConcurrentHookTest(unittest.TestCase):
                 stub = root / name
                 stub.write_text("#!/bin/sh\n" + body + "\n")
                 stub.chmod(0o700)
-            env = dict(os.environ, XDG_STATE_HOME=directory, PATH=directory + ":" + os.environ["PATH"])
+            env = dict(os.environ, XDG_RUNTIME_DIR=directory, PATH=directory + ":" + os.environ["PATH"])
             state = root / "hermes-attention" / "state.json"
 
             def emit(event):

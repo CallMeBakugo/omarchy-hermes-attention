@@ -21,32 +21,37 @@ FIELD_LIMITS = {"command": 500, "description": 240, "patternKeys": 256,
 DIRECTORY = os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW
 SAFE_FILE = os.O_NOFOLLOW | os.O_NONBLOCK
 STATE_NAME = "state.json"
+MAX_AGE = 240 * 60  # Upper limit of staleMin in manifest.json
+
+
+def require_private_directory(fd):
+    info = os.fstat(fd)
+    if info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise PermissionError("Private directory required")
 
 
 @contextmanager
 def state_directory(create):
-    base = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
+    base = os.environ.get("XDG_RUNTIME_DIR", "")
     if not os.path.isabs(base):
-        raise ValueError("State directory must be absolute")
-    parts = os.path.normpath(os.path.join(base, "hermes-attention")).split("/")
+        raise ValueError("Absolute XDG_RUNTIME_DIR required")
+    parts = os.path.normpath(base).split("/")
     fd = os.open("/", DIRECTORY)
     try:
         for part in filter(None, parts):
-            try:
-                child = os.open(part, DIRECTORY, dir_fd=fd)
-            except FileNotFoundError:
-                if not create:
-                    raise
-                try:
-                    os.mkdir(part, 0o700, dir_fd=fd)
-                except FileExistsError:
-                    pass
-                child = os.open(part, DIRECTORY, dir_fd=fd)
+            child = os.open(part, DIRECTORY, dir_fd=fd)
             os.close(fd)
             fd = child
-        info = os.fstat(fd)
-        if info.st_uid != os.getuid() or info.st_mode & 0o077:
-            raise PermissionError("Private state directory required")
+        require_private_directory(fd)
+        if create:
+            try:
+                os.mkdir("hermes-attention", 0o700, dir_fd=fd)
+            except FileExistsError:
+                pass
+        child = os.open("hermes-attention", DIRECTORY, dir_fd=fd)
+        os.close(fd)
+        fd = child
+        require_private_directory(fd)
         yield fd
     finally:
         os.close(fd)
@@ -89,7 +94,7 @@ def read_state(directory):
         raise ValueError("Invalid state")
     if state.get("pending") is not True:
         return {"pending": False}
-    result = {key: clipped(state.get(key), limit) for key, limit in FIELD_LIMITS.items()}
+    result = {key: clipped(state[key], limit) for key, limit in FIELD_LIMITS.items() if key in state}
     # Older hooks did not assign generations. Include file identity and mtime
     # so their same-second requests can also expire conditionally.
     generation = state.get("generation")
@@ -142,9 +147,18 @@ def clear(directory, previous):
     write_state(directory, {"pending": False})
 
 
+def expired(state):
+    if not state or not state.get("pending"):
+        return False
+    age = int(time.time()) - state["since"]
+    return age < 0 or age >= MAX_AGE
+
+
 def publish(directory):
     try:
         state = read_state(directory)
+        if expired(state):
+            state = {"pending": False}
     except (OSError, ValueError, RecursionError):
         state = None
     print(json.dumps(state, separators=(",", ":")), flush=True)
@@ -235,6 +249,9 @@ def main(args):
                 if event != "pre_approval_request" and args != ["--clear"]:
                     return
                 previous = {}
+            if expired(previous):
+                # Keep the notification ID for replacement or dismissal.
+                previous["count"] = 0
             if event == "pre_approval_request":
                 keys = {"patternKeys": "pattern_keys", "sessionKey": "session_key"}
                 state = {k: clipped(fields.get(keys.get(k, k)), n) for k, n in FIELD_LIMITS.items()}
@@ -244,6 +261,9 @@ def main(args):
                 write_state(directory, state)
             elif previous.get("pending"):
                 if event == "post_approval_response" and previous["count"] > 1:
+                    # We cannot tell which request remains outstanding.
+                    for key in FIELD_LIMITS:
+                        previous.pop(key, None)
                     previous["count"] -= 1
                     write_state(directory, previous)
                 elif args[:1] != ["--clear-if"] or args[1] == previous["generation"]:

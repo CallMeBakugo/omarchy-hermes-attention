@@ -23,6 +23,7 @@ Panel {
 
   property var state: null
   readonly property bool pending: !!state && state.pending === true
+  readonly property bool hasDetails: !!state && state.command !== undefined
   readonly property int count: state && state.count > 0 ? state.count : 0
   readonly property int sinceEpoch: state && state.since > 0 ? state.since : 0
   readonly property string sinceIso: {
@@ -150,7 +151,6 @@ Panel {
 
     tooltipText: root.pending
       ? "Hermes needs your approval" + (root.count > 1 ? " (" + root.count + " waiting)" : "")
-        + (root.waitingFor !== "" ? "\n" + root.waitingFor.replace(/</g, "‹").replace(/>/g, "›") : "")
       : "Hermes approvals: all clear"
     onPressed: function(buttonCode) {
       if (buttonCode === Qt.RightButton) root.silence()
@@ -211,7 +211,7 @@ Panel {
             width: parent.width
             title: "Hermes Attention"
             meta: root.pending ? "WAITING ON YOU" : "All clear"
-            detail: root.pending && root.count > 1 ? root.count + " stacked" : ""
+            detail: root.pending && (root.count > 1 || !root.hasDetails) ? root.count + " waiting" : ""
             foreground: root.pending ? root.urgent : root.foreground
             fontFamily: root.fontFamily
 
@@ -242,7 +242,7 @@ Panel {
 
           // ---------- Command card ----------
           BorderSurface {
-            visible: root.pending
+            visible: root.hasDetails
             width: parent.width
             implicitHeight: commandColumn.implicitHeight + Style.space(12) * 2
             color: root.alpha(root.urgent, 0.10)
